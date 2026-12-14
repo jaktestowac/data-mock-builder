@@ -2,8 +2,48 @@ type ValueOrFactory<T> =
   | T
   | ((obj?: any, index?: number, options?: { deepCopy?: boolean; skipValidation?: boolean }) => T);
 
-// Add type definition for field validator
-type FieldValidator = (value: any, fieldName: string) => { success: boolean; errorMsg?: string };
+/**
+ * Field validator. Return `{ success, errorMsg? }`, a boolean, or a string
+ * (a string is treated as a failure with that message).
+ */
+type FieldValidator = (value: any, fieldName: string) => { success: boolean; errorMsg?: string } | boolean | string;
+
+type BuildOptions = { deepCopy?: boolean; skipValidation?: boolean };
+
+/** Returns an error message if the validator result is a failure, otherwise undefined. */
+function validationError(result: ReturnType<FieldValidator>, name: string): string | undefined {
+  const fallback = `Validation failed for field "${name}"`;
+  if (typeof result === "string") return result || fallback;
+  if (typeof result === "boolean") return result ? undefined : fallback;
+  return result?.success ? undefined : result?.errorMsg || fallback;
+}
+
+/**
+ * Deep-copies arrays and plain objects so builds don't share mutable state.
+ * Everything else (class instances, Dates, Maps, typed arrays, functions...) is kept by reference.
+ * Circular references are preserved in the copy.
+ */
+function deepClone<V>(value: V, seen = new WeakMap<object, unknown>()): V {
+  if (value === null || typeof value !== "object") return value;
+  if (seen.has(value)) return seen.get(value) as V;
+
+  if (Array.isArray(value)) {
+    const copy: unknown[] = [];
+    seen.set(value, copy);
+    value.forEach((item, i) => (copy[i] = deepClone(item, seen)));
+    return copy as V;
+  }
+
+  const proto = Object.getPrototypeOf(value);
+  if (proto !== Object.prototype && proto !== null) return value;
+
+  const copy: Record<string, unknown> = Object.create(proto);
+  seen.set(value, copy);
+  for (const key of Object.keys(value)) {
+    copy[key] = deepClone((value as Record<string, unknown>)[key], seen);
+  }
+  return copy as V;
+}
 
 interface FieldDefinition<T> {
   name: string;
@@ -190,12 +230,20 @@ export class MockBuilder {
    * @private
    */
   private addValidator(name: string, validator: FieldValidator) {
-    const fieldIndex = this.fields.findIndex((field) => field.name === name);
-    if (fieldIndex === -1) {
+    // Attach to the last definition: it is the one whose value ends up in the built object.
+    const field = this.lastDefinition(name);
+    if (!field) {
       throw new Error(`Cannot add validator: field '${name}' not found.`);
     }
-    this.fields[fieldIndex].validator = validator;
+    field.validator = validator;
     return this;
+  }
+
+  private lastDefinition(name: string): FieldDefinition<any> | undefined {
+    for (let i = this.fields.length - 1; i >= 0; i--) {
+      if (this.fields[i].name === name) return this.fields[i];
+    }
+    return undefined;
   }
 
   /**
@@ -212,7 +260,11 @@ export class MockBuilder {
         ? (obj?: any, index?: number, options?: { deepCopy?: boolean; skipValidation?: boolean }) =>
             (val as Function)(obj, index, options)
         : () => val;
-    this.fields.push({ name, generator });
+    // A redefined field keeps the validator of its previous definition.
+    const previous = this.lastDefinition(name);
+    const validator = previous?.validator;
+    if (previous) previous.validator = undefined;
+    this.fields.push({ name, generator, validator });
     this.currentFieldName = name; // Update the current field name
     return this;
   }
@@ -229,6 +281,9 @@ export class MockBuilder {
    * ```
    */
   repeat(n: number) {
+    if (!Number.isInteger(n) || n < 0) {
+      throw new RangeError(`repeat() expects an integer >= 0, got ${n}`);
+    }
     this.repeatCount = n;
     return this;
   }
@@ -323,8 +378,20 @@ export class MockBuilder {
    *   }));
    * ```
    */
-  validator(fieldName: string, validator: FieldValidator) {
-    return this.addValidator(fieldName, validator);
+  validator(fieldName: string, validator: FieldValidator): this;
+  /** Adds a validator to the field defined most recently. */
+  validator(validator: FieldValidator): this;
+  validator(fieldNameOrValidator: string | FieldValidator, validator?: FieldValidator) {
+    if (typeof fieldNameOrValidator === "function") {
+      if (!this.currentFieldName) {
+        throw new Error("validator() must be called after defining a field");
+      }
+      return this.addValidator(this.currentFieldName, fieldNameOrValidator);
+    }
+    if (typeof validator !== "function") {
+      throw new TypeError(`validator("${fieldNameOrValidator}", fn) expects a function as the second argument`);
+    }
+    return this.addValidator(fieldNameOrValidator, validator);
   }
 
   /**
@@ -344,39 +411,13 @@ export class MockBuilder {
    * const users = builder.repeat(2).build<User[]>();
    * ```
    */
-  build<T extends object = any>(options: { deepCopy?: boolean; skipValidation?: boolean } = {}): T {
-    // Helper to deep clone objects/arrays to avoid mutation between builds
-    function deepClone<V>(value: V): V {
-      if (Array.isArray(value)) {
-        return value.map(deepClone) as any;
-      }
-      if (
-        value &&
-        typeof value === "object" &&
-        !(value instanceof Date) &&
-        !(value instanceof RegExp) &&
-        !(value instanceof Function) &&
-        !(value instanceof Map) &&
-        !(value instanceof Set) &&
-        !(value instanceof WeakMap) &&
-        !(value instanceof WeakSet) &&
-        !(value instanceof Error) &&
-        !(value instanceof Promise)
-      ) {
-        const result: any = {};
-        for (const key in value) {
-          result[key] = deepClone((value as any)[key]);
-        }
-        return result;
-      }
-      return value;
-    }
+  build<T extends object = any>(buildOptions: BuildOptions = {}): T {
+    const useDeepCopy = typeof buildOptions.deepCopy === "boolean" ? buildOptions.deepCopy : this.deepCopyEnabled;
+    const skipValidation =
+      buildOptions.skipValidation === undefined ? this.defaultSkipValidation : buildOptions.skipValidation;
 
-    const useDeepCopy = typeof options.deepCopy === "boolean" ? options.deepCopy : this.deepCopyEnabled;
-    const skipValidation = options.skipValidation === undefined ? this.defaultSkipValidation : options.skipValidation;
-
-    options.deepCopy = useDeepCopy;
-    options.skipValidation = skipValidation;
+    // Resolved options passed to factories; the caller's object is left untouched.
+    const options: BuildOptions = { ...buildOptions, deepCopy: useDeepCopy, skipValidation };
 
     const createOne = (index?: number) => {
       const obj: Record<string, any> = {};
@@ -388,9 +429,9 @@ export class MockBuilder {
 
         // Run field validator if present and validation is not skipped
         if (!skipValidation && validator) {
-          const validationResult = validator(obj[name], name);
-          if (!validationResult.success) {
-            validationErrors.push(validationResult.errorMsg || `Validation failed for field "${name}"`);
+          const error = validationError(validator(obj[name], name), name);
+          if (error !== undefined) {
+            validationErrors.push(error);
           }
         }
       }
@@ -403,39 +444,10 @@ export class MockBuilder {
       return obj;
     };
 
-    // --- Validation helper ---
-    function validateFields<U>(obj: any, typeKeys: string[]) {
-      for (const key of typeKeys) {
-        if (!(key in obj)) {
-          throw new Error(`Missing field "${key}" in built object.`);
-        }
-      }
-    }
-
-    // --- Get type keys if T is not 'any' ---
-    function getTypeKeys<V extends object>(): string[] {
-      // This hack uses a dummy object to extract keys at runtime if T is not 'any'
-      // At runtime, T is erased, so this only works if user passes a value as a type argument
-      // Otherwise, returns empty array (no validation)
-      return (Object.keys({} as V) as string[]) || [];
-    }
-
-    const typeKeys = getTypeKeys<T>();
-
     if (this.repeatCount === 1) {
-      const obj = createOne();
-      if (!skipValidation && typeKeys.length > 0) {
-        validateFields(obj, typeKeys);
-      }
-      return obj as T;
+      return createOne() as T;
     }
 
-    const arr = Array.from({ length: this.repeatCount }, (_, index) => createOne(index)) as T;
-    if (!skipValidation && typeKeys.length > 0 && Array.isArray(arr)) {
-      for (const obj of arr as any[]) {
-        validateFields(obj, typeKeys);
-      }
-    }
-    return arr;
+    return Array.from({ length: this.repeatCount }, (_, index) => createOne(index)) as T;
   }
 }

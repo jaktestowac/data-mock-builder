@@ -295,29 +295,24 @@ const f = builder.build({ deepCopy: false }); // deep copy OFF for this build
 
 #### Field Validation
 
-By default, field validation is **skipped** for performance and compatibility.  
-If you want to validate that all fields required by a type are present in the built object, use:
+By default, field validation is **skipped** for performance and compatibility.
+Validators you add with `.validator()` run only when you build with `{ skipValidation: false }` (or create the builder with `new MockBuilder({ skipValidation: false })`).
+
+A validator can return `{ success, errorMsg? }`, a boolean, or a string (treated as a failure with that message):
 
 ```typescript
-interface User {
-  id: number;
-  name: string;
-}
+const builder = new MockBuilder()
+  .field("id")
+  .number(1)
+  .validator((id) => id > 0) // boolean
+  .field("name")
+  .string("")
+  .validator((name) => name.length > 0 || "name must not be empty"); // true or an error message
 
-const builder = new MockBuilder().field("id").number(1);
-// This will NOT throw by default:
-const user = builder.build<User>();
-
-// To enable runtime validation:
-try {
-  builder.build<User>({ skipValidation: false }); // Throws if any required field is missing
-} catch (err) {
-  console.error(err);
-}
+builder.build({ skipValidation: false }); // Throws: Validation errors:\nname must not be empty
 ```
 
-> **Note:** Due to TypeScript type erasure, runtime validation only works for plain objects, not for arrays of objects (e.g., `User[]`).  
-> For most use cases, type safety is enforced at compile time.
+> **Note:** The type argument of `build<User>()` is only a compile-time cast. TypeScript types do not exist at runtime, so the builder cannot check that the built object has every field of `User`; add validators for the fields you need to check.
 
 ---
 
